@@ -235,7 +235,7 @@ class TestVersionAndJson:
             run_cli("--version")
 
         assert excinfo.value.code == 0
-        assert capsys.readouterr().out == f"fast-crewai {__version__}\n"
+        assert capsys.readouterr().out == f"fast-crewai {cli._installed_version()}\n"
 
     @pytest.mark.parametrize("available", [True, False])
     def test_status_json_is_the_whole_output(self, run_cli, monkeypatch, available):
@@ -244,7 +244,7 @@ class TestVersionAndJson:
         report = json.loads(run_cli("status", "--json"))
 
         assert sorted(report) == ["components", "fast_crewai_version", "rust_extension", "shim"]
-        assert report["fast_crewai_version"] == __version__
+        assert report["fast_crewai_version"] == cli._installed_version()
         assert report["rust_extension"] is available
         assert sorted(report["components"]) == (sorted(COMPONENTS) if available else [])
         assert {"crewai_version", "patches", "accelerated_components", "summary"} <= set(
@@ -259,6 +259,19 @@ class TestVersionAndJson:
         monkeypatch.setattr(cli, "_shim_status", noisy)
 
         assert json.loads(run_cli("status", "--json"))["shim"] == {"summary": "quiet"}
+
+    def test_version_comes_from_package_metadata(self, run_cli, monkeypatch):
+        monkeypatch.setattr(cli, "version", lambda name: "9.8.7")
+
+        assert json.loads(run_cli("status", "--json"))["fast_crewai_version"] == "9.8.7"
+
+    def test_version_falls_back_in_a_source_checkout(self, monkeypatch):
+        def missing(name):
+            raise cli.PackageNotFoundError(name)
+
+        monkeypatch.setattr(cli, "version", missing)
+
+        assert cli._installed_version() == __version__
 
     def test_json_is_rejected_for_other_commands(self, run_cli, capsys):
         with pytest.raises(SystemExit) as excinfo:
