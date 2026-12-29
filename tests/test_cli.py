@@ -16,7 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from fast_crewai import __main__ as cli
-from fast_crewai import utils
+from fast_crewai import __version__, utils
 
 COMPONENTS = ["memory", "tools", "tasks", "serialization", "database"]
 ENV_KEYS = [f"FAST_CREWAI_{name.upper()}" for name in COMPONENTS]
@@ -227,6 +227,45 @@ class TestInfo:
                 f"  Expected Improvement: {info['improvement']}\n"
                 f"  Description: {info['description']}\n"
             ) in out
+
+
+class TestVersionAndJson:
+    def test_version_exits_with_code_0(self, run_cli, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            run_cli("--version")
+
+        assert excinfo.value.code == 0
+        assert capsys.readouterr().out == f"fast-crewai {__version__}\n"
+
+    @pytest.mark.parametrize("available", [True, False])
+    def test_status_json_is_the_whole_output(self, run_cli, monkeypatch, available):
+        set_acceleration_available(monkeypatch, available)
+
+        report = json.loads(run_cli("status", "--json"))
+
+        assert sorted(report) == ["components", "fast_crewai_version", "rust_extension", "shim"]
+        assert report["fast_crewai_version"] == __version__
+        assert report["rust_extension"] is available
+        assert sorted(report["components"]) == (sorted(COMPONENTS) if available else [])
+        assert {"crewai_version", "patches", "accelerated_components", "summary"} <= set(
+            report["shim"]
+        )
+
+    def test_status_json_keeps_stray_prints_off_stdout(self, run_cli, monkeypatch, capsys):
+        def noisy():
+            print("noise")
+            return {"summary": "quiet"}
+
+        monkeypatch.setattr(cli, "_shim_status", noisy)
+
+        assert json.loads(run_cli("status", "--json"))["shim"] == {"summary": "quiet"}
+
+    def test_json_is_rejected_for_other_commands(self, run_cli, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            run_cli("env", "--json")
+
+        assert excinfo.value.code == 2
+        assert "--json is only supported by the status command" in capsys.readouterr().err
 
 
 class TestArguments:
