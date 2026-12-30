@@ -193,6 +193,17 @@ class AcceleratedTaskExecutor:
         self._semaphore = None
         self._semaphore_loop = None
 
+        # The Rust path needs these too: execute_task() and clear() always use
+        # them, and any method can fall back to Python after a Rust error.
+        self._active_tasks = 0
+        self._tasks = {}
+        self._stats = {
+            "tasks_scheduled": 0,
+            "tasks_completed": 0,
+            "tasks_failed": 0,
+            "total_execution_time_ms": 0,
+        }
+
         # Check if Rust implementation should be used
         if use_rust is None:
             # Check environment variable
@@ -217,25 +228,9 @@ class AcceleratedTaskExecutor:
                 self._use_rust = False
                 self._executor = None
                 self._implementation = "python"
-                self._active_tasks = 0
-                self._tasks = {}
-                self._stats = {
-                    "tasks_scheduled": 0,
-                    "tasks_completed": 0,
-                    "tasks_failed": 0,
-                    "total_execution_time_ms": 0,
-                }
         else:
             self._executor = None
             self._implementation = "python"
-            self._active_tasks = 0
-            self._tasks = {}
-            self._stats = {
-                "tasks_scheduled": 0,
-                "tasks_completed": 0,
-                "tasks_failed": 0,
-                "total_execution_time_ms": 0,
-            }
 
     def register_task(self, task_id: str, dependencies: list = None) -> None:
         """
