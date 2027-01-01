@@ -255,7 +255,7 @@ class AcceleratedSQLiteWrapper:
             return self._python_execute_query(query, params)
 
     def _python_execute_query(
-        self, query: str, params: Optional[Dict[str, Any]] = None
+        self, query: str, params: Optional[Any] = None
     ) -> List[Dict[str, Any]]:
         """Python implementation of query execution for fallback."""
         try:
