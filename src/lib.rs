@@ -924,6 +924,9 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// not block each other in WAL mode, and a second writer waits for the first.
 fn init_connection(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    if std::env::var("FC_NO_WAL").is_ok() {
+        return Ok(());
+    }
     conn.execute_batch("PRAGMA journal_mode=WAL;")
 }
 

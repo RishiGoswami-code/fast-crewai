@@ -23,26 +23,10 @@ jobs:
     - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       with: { toolchain: stable, cache: false }
     - run: for d in base fix; do (cd $d && uv python pin 3.13 && uv sync -q --dev && uv run maturin develop 2>&1 | tail -1); done
-    - run: for d in base fix; do echo "== HAZARD $d"; (cd $d && timeout 120 uv run --no-sync python ../fix/hazard.py 2>&1 || echo "exit $?"); done
-    - run: cd fix && uv run --no-sync pytest -q --tb=short tests/test_database_concurrency.py | grep -v "^  " | tail -45 || true
-  scaling:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix: { os: [ubuntu-latest, windows-latest] }
-    defaults: { run: { shell: bash } }
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with: { persist-credentials: false }
-    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
-      with: { toolchain: stable, cache: false }
-    - run: uv python pin 3.13 && uv sync -q --dev
     - run: |
-        b(){ echo "== VARIANT $1"; LIBSQLITE3_FLAGS="$2" uv run --no-sync maturin develop --release 2>&1 | grep -iE "error|installed" ; uv run --no-sync python benchmarks/database_threads.py --repeat 3; }
-        b plain ""
-        b no-memory-management "-USQLITE_ENABLE_MEMORY_MANAGEMENT"
-        b no-memstatus "-DSQLITE_DEFAULT_MEMSTATUS=0"
-        b both "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
-        b plain-again ""
+        go(){ dir=$1; shift; for n in 1 2 3; do echo "RESULT $dir $* #$n: $(cd $dir && timeout 60 uv run --no-sync python ../fix/hazard/mix.py "$@" 2>&1 | grep -E "^saved|Fatal|Error" | head -3 | tr '\n' ' ')"; done; }
+        cd base && uv run --no-sync python -c "import sys; sys.path.insert(0,'../fix/hazard'); import fast_crewai; print('BASE USES', fast_crewai.__file__)"; cd ..
+        for m in seq threads; do
+          go base $m; go base $m walfirst; go fix $m
+          export FC_NO_WAL=1; echo "-- next: fix without WAL"; go fix $m; unset FC_NO_WAL
+        done
