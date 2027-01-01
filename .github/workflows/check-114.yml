@@ -17,12 +17,6 @@ jobs:
     - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       with: { toolchain: stable, components: "rustfmt, clippy" }
     - run: |
-        set +e
-        uv python pin 3.13; uv sync -q --dev
-        for v in $BASE HEAD; do
-          git checkout -q $v -- src/lib.rs fast_crewai
-          echo "LINT $v mypy: $(uv run --no-sync mypy fast_crewai --ignore-missing-imports | tail -1)"
-          touch src/lib.rs; cargo clippy --all-targets > clippy.txt 2>&1; echo "LINT $v clippy exit $? count $(grep -c -E '^(warning|error)' clippy.txt)"; grep -E -A1 '^(warning|error)' clippy.txt | sed "s/^/LINT $v /"
-          cargo fmt --all -- --check > fmt.txt; echo "LINT $v fmt diffs: $(grep -c '^Diff' fmt.txt)"; grep '^Diff' fmt.txt | sed "s/^/LINT $v /"
-        done
-        git checkout -q HEAD -- .; grep -n "fn load_memories" src/lib.rs | sed 's/^/LINT at /'
+        set +e; export CARGO_TERM_COLOR=never RUSTFLAGS=
+        cargo fmt --all -- --check | awk '/^Diff/{split($0,a,":"); p=(a[2]>=1290 && a[2]<=1360)} p' | sed "s/^/LINT fmt|/"
+        for v in $BASE HEAD; do git checkout -q $v -- src/lib.rs; touch src/lib.rs; cargo clippy --all-targets > clippy.txt 2>&1; echo "LINT $v clippy exit $?"; grep -E -A1 '^(warning|error)' clippy.txt | sed "s/^/LINT $v /"; done
