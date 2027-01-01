@@ -56,6 +56,10 @@ See the [supported-versions policy](SUPPORT.md) for the meaning of releases befo
 
 ### Fixed
 
+- `AcceleratedSQLiteWrapper.load_memories()` now reads through the Rust extension when
+  it is in use, instead of always opening the file with Python's `sqlite3`. On Linux,
+  mixing the two could crash the process if the database was in WAL mode
+  ([#114](https://github.com/neul-labs/fast-crewai/issues/114)).
 - `AcceleratedTaskExecutor` no longer raises `AttributeError` on the Rust path from
   `clear()`, `execute_task()` or a fallback to Python after a Rust error
   ([#67](https://github.com/neul-labs/fast-crewai/issues/67)).

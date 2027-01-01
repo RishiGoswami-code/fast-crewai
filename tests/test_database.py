@@ -185,7 +185,7 @@ class _FailingWrapper:
         raise self._error
 
     execute_query = execute_update = execute_batch = _fail
-    insert_memory = search_memories = get_all_memories = _fail
+    insert_memory = search_memories = get_all_memories = load_memories = _fail
 
 
 _CALLS = [
@@ -197,6 +197,7 @@ _CALLS = [
     pytest.param(lambda db: db.save_memory("Deploy", {}, "2026-01-02T00:00:00", 1.0), id="save"),
     pytest.param(lambda db: db.search_memories_fts("billing"), id="search"),
     pytest.param(lambda db: db.get_all_memories(), id="get-all"),
+    pytest.param(lambda db: db.load_memories("Deploy"), id="load"),
 ]
 
 
@@ -286,3 +287,41 @@ def test_named_parameters_work_and_keep_the_backend(tmp_path, use_rust, params):
     assert db.execute_update("DELETE FROM long_term_memories WHERE id = :id", params) == 1
 
     assert db._use_rust is use_rust
+
+
+@pytest.mark.parametrize("use_rust", _BACKENDS)
+def test_load_memories_returns_the_latest_rows_with_their_types(tmp_path, use_rust):
+    db = AcceleratedSQLiteWrapper(str(tmp_path / "load.db"), use_rust=use_rust)
+    db.save_memory("Deploy", {"run": 1}, "2026-01-01T00:00:00", 1)
+    db.save_memory("Deploy", {"run": 2}, "2026-01-02T00:00:00", 0.9)
+    db.save_memory("Deploy", {"run": 3}, "2026-01-02T00:00:00", 0.5)
+    db.save_memory("Deploy the billing service", {}, "2026-01-03T00:00:00", 1.0)
+    db.execute_update("INSERT INTO long_term_memories (task_description) VALUES ('Empty')")
+
+    # The newest first, and the lower score first when the dates are equal.
+    assert db.load_memories("Deploy", latest_n=2) == [
+        {"metadata": {"run": 3}, "datetime": "2026-01-02T00:00:00", "score": 0.5},
+        {"metadata": {"run": 2}, "datetime": "2026-01-02T00:00:00", "score": 0.9},
+    ]
+    assert len(db.load_memories("Deploy")) == 3
+    assert all(type(row["score"]) is float for row in db.load_memories("Deploy"))
+    assert db.load_memories("Empty") == [{"metadata": None, "datetime": None, "score": None}]
+    assert db.load_memories("Missing") is None
+
+
+@_native_only
+def test_load_memories_does_not_open_the_file_with_python(tmp_path, monkeypatch):
+    # Python's sqlite3 is a second copy of SQLite in the process. On POSIX systems the
+    # two copies do not see each other's file locks, which can corrupt the database.
+    db = AcceleratedSQLiteWrapper(str(tmp_path / "load.db"), use_rust=True)
+    db.save_memory("Deploy", {}, "2026-01-01T00:00:00", 1.0)
+
+    def no_python_connection(*args, **kwargs):
+        raise AssertionError("opened the database with Python's sqlite3")
+
+    monkeypatch.setattr("fast_crewai.database.sqlite3.connect", no_python_connection)
+
+    assert db.load_memories("Deploy") == [
+        {"metadata": {}, "datetime": "2026-01-01T00:00:00", "score": 1.0}
+    ]
+    assert db.load_memories("Missing") is None
