@@ -1328,9 +1328,10 @@ impl RustSQLiteWrapper {
             })?;
 
         let rows = stmt
-            .query_map(rusqlite::params![task_description, latest_n as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_map(
+                rusqlite::params![task_description, latest_n as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                     "Failed to execute query: {}",
