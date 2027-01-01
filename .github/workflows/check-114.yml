@@ -7,16 +7,49 @@ permissions:
 env:
   BASE: a9670eb1019214929d0b9936e89e4a129f304bfc
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    defaults: { run: { shell: bash } }
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with: { persist-credentials: false, fetch-depth: 0 }
+      with: { persist-credentials: false }
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
     - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       with: { toolchain: stable, components: "rustfmt, clippy" }
+    - run: uv python pin ${{ matrix.python }} && uv sync --dev
+    - run: uv run maturin develop
+    - run: uv run python -c "import fast_crewai, sys; sys.exit(0 if fast_crewai.is_rust_available() else 1)"
+    - run: uv run --no-sync pytest -q -rs tests/test_database.py
+    - if: always()
+      run: uv run --no-sync pytest -m "not slow and not integration and not performance" -q --tb=short -rs
+    - if: always() && matrix.os == 'ubuntu-latest' && matrix.python == '3.11'
+      run: uv run --no-sync pytest -q --tb=short -rs
+    - if: always() && matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+      run: |
+        uv run --no-sync black --check fast_crewai tests; uv run --no-sync isort --check-only fast_crewai tests; uv run --no-sync flake8 fast_crewai tests --max-line-length=100 --extend-ignore=E203,W503
+        echo "LINT mypy $(uv run --no-sync mypy fast_crewai --ignore-missing-imports | tail -1)"
+        echo "LINT fmt diffs $(cargo fmt --all -- --check | grep -c '^Diff') (main has 18)"
+        export CARGO_TERM_COLOR=never RUSTFLAGS=; cargo clippy --all-targets 2>&1 | grep -A1 '^warning' | grep -E 'src/lib.rs:' | sed 's/^/LINT clippy /' || true
+  mixed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with: { persist-credentials: false, path: fix }
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with: { persist-credentials: false, path: base, ref: "${{ env.BASE }}" }
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      with: { toolchain: stable, cache: false }
+    - run: for d in base fix; do (cd $d && uv python pin 3.13 && uv sync -q --dev && uv run maturin develop 2>&1 | tail -1); done
     - run: |
-        set +e; export CARGO_TERM_COLOR=never RUSTFLAGS=
-        cargo fmt --all -- --check | awk '/^Diff/{split($0,a,":"); p=(a[2]>=1290 && a[2]<=1360)} p' | sed "s/^/LINT fmt|/"
-        for v in $BASE HEAD; do git checkout -q $v -- src/lib.rs; touch src/lib.rs; cargo clippy --all-targets > clippy.txt 2>&1; echo "LINT $v clippy exit $?"; grep -E -A1 '^(warning|error)' clippy.txt | sed "s/^/LINT $v /"; done
+        for d in base fix; do (cd $d; uv run --no-sync python -c "import sys; sys.path.insert(0,'../fix/hazard'); import fast_crewai; print('USES', fast_crewai.__file__)"
+        for m in "threads walfirst" "seq walfirst" threads; do for n in 1 2 3 4 5 6; do echo "RESULT $d $m #$n: $(timeout 60 uv run --no-sync python ../fix/hazard/mix.py $m 2>&1 | grep -E '^saved|Fatal|Error' | head -2 | tr '\n' ' ')"; done; done); done
+    - if: always()
+      run: cp fix/tests/test_database.py base/tests/ && cd base && uv run --no-sync pytest -q --tb=line tests/test_database.py | tail -12 || true
