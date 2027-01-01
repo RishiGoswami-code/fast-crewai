@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: { os: [ubuntu-latest, windows-latest] }
+      matrix: { os: [ubuntu-latest] }
     defaults: { run: { shell: bash } }
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,8 +24,6 @@ jobs:
       with: { toolchain: stable, cache: false }
     - run: |
         (cd base && uv python pin 3.13 && uv sync -q --dev && uv run maturin develop --release 2>&1 | tail -1)
-        (cd fix && uv python pin 3.13 && uv sync -q --dev && LIBSQLITE3_FLAGS=-USQLITE_ENABLE_MEMORY_MANAGEMENT uv run maturin develop --release 2>&1 | tail -1)
     - run: |
         cd base; uv run --no-sync python -c "import sys; sys.path.insert(0,'../fix/hazard'); import fast_crewai; print('BASE USES', fast_crewai.__file__)"
-        for n in 1 2 3 4 5; do echo "REPRO base #$n: $(timeout 60 uv run --no-sync python ../fix/hazard/repro.py 2>&1 | tail -2 | tr '\n' ' ')"; done
-    - run: for r in 1 2 3; do for d in base fix; do echo "== round $r $d"; (cd $d && uv run --no-sync python ../fix/benchmarks/database_threads.py --repeat 3); done; done
+        for a in "" savefirst onlyafter "savefirst onlyafter"; do for n in 1 2 3 4; do echo "REPRO base [$a] #$n: $(timeout 60 uv run --no-sync python -X faulthandler ../fix/hazard/repro.py $a 2>&1 | grep -E "see|Fatal|Error" | head -2 | tr '\n' ' ')"; done; done
