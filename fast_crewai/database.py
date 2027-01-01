@@ -586,15 +586,19 @@ class AcceleratedSQLiteWrapper:
         if latest_n > MAX_QUERY_LIMIT:
             latest_n = MAX_QUERY_LIMIT
 
-        query = """
-            SELECT metadata, datetime, score
-            FROM long_term_memories
-            WHERE task_description = ?
-            ORDER BY datetime DESC, score ASC
-            LIMIT ?
-        """
-        params = (task_description, latest_n)
-        rows = self.execute_query(query, params)
+        if self._use_rust:
+            try:
+                rows = [
+                    {"metadata": metadata, "datetime": datetime, "score": score}
+                    for metadata, datetime, score in self._wrapper.load_memories(
+                        task_description, latest_n
+                    )
+                ]
+            except Exception as e:
+                self._handle_rust_error("load_memories", e)
+                rows = self._python_load_memories(task_description, latest_n)
+        else:
+            rows = self._python_load_memories(task_description, latest_n)
 
         if rows:
             results = []
@@ -618,6 +622,17 @@ class AcceleratedSQLiteWrapper:
             return results
 
         return None
+
+    def _python_load_memories(self, task_description: str, latest_n: int) -> List[Dict[str, Any]]:
+        """Python implementation of load_memories for fallback."""
+        query = """
+            SELECT metadata, datetime, score
+            FROM long_term_memories
+            WHERE task_description = ?
+            ORDER BY datetime DESC, score ASC
+            LIMIT ?
+        """
+        return self._python_execute_query(query, (task_description, latest_n))
 
     def reset(self) -> None:
         """Reset the database by deleting all entries."""

@@ -1291,6 +1291,66 @@ impl RustSQLiteWrapper {
         Ok(results)
     }
 
+    /// Load the latest memories of one task as (metadata, datetime, score)
+    #[allow(clippy::type_complexity)]
+    pub fn load_memories(
+        &self,
+        task_description: &str,
+        latest_n: usize,
+    ) -> PyResult<Vec<(Option<String>, Option<String>, Option<f64>)>> {
+        let pool = self.connection_pool.lock().map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "Failed to acquire pool lock: {}",
+                e
+            ))
+        })?;
+
+        let conn = pool.get().map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "Failed to get connection: {}",
+                e
+            ))
+        })?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT metadata, datetime, score
+                 FROM long_term_memories
+                 WHERE task_description = ?1
+                 ORDER BY datetime DESC, score ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to prepare query: {}",
+                    e
+                ))
+            })?;
+
+        let rows = stmt
+            .query_map(rusqlite::params![task_description, latest_n as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to execute query: {}",
+                    e
+                ))
+            })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row.map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to read row: {}",
+                    e
+                ))
+            })?);
+        }
+
+        Ok(results)
+    }
+
     /// Get all memories ordered by datetime (most recent first)
     pub fn get_all_memories(&self, limit: usize) -> PyResult<Vec<HashMap<String, String>>> {
         let pool = self.connection_pool.lock().map_err(|e| {
