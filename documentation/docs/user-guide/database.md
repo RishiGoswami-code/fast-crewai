@@ -258,8 +258,9 @@ db = AcceleratedSQLiteWrapper(db_path="db.db", pool_size=100)
 
 ### Database Locked
 
-For high-concurrency, consider WAL mode:
+With the Rust extension, the database is switched to WAL mode, so searches keep working while
+another thread writes, and a writer waits up to 5 seconds for another one. This error means that
+a write waited longer than that. Keep write transactions short.
 
-```python
-db.execute_update("PRAGMA journal_mode=WAL")
-```
+In WAL mode, SQLite keeps recent changes in `-wal` and `-shm` files next to the database while it
+is open. Keep them together with the database file if you copy it while it is in use.

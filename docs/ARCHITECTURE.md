@@ -291,7 +291,7 @@ Python Threading (GIL):     Rust Async (Work-Stealing):
 ```rust
 #[pyclass]
 pub struct RustSQLiteWrapper {
-    connection_pool: Arc<Mutex<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>>>,
+    connection_pool: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 }
 
 #[pymethods]
@@ -336,7 +336,7 @@ impl RustSQLiteWrapper {
         }
             
         Ok(RustSQLiteWrapper {
-            connection_pool: Arc::new(Mutex::new(pool)),
+            connection_pool: pool,
         })
     }
 }

@@ -6,6 +6,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
+use std::time::Duration;
 
 // Add a new struct to store memory items with metadata
 #[derive(Debug, Clone)]
@@ -916,435 +917,418 @@ fn fts5_literal_query(query: &str) -> String {
         .join(" ")
 }
 
+/// How long a connection waits for another writer before SQLite reports that the database is locked.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Settings that every connection in the pool needs for concurrent use: readers and a writer do
+/// not block each other in WAL mode, and a second writer waits for the first.
+fn init_connection(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")
+}
+
+/// Copy named parameters out of Python, so that the query can run without the GIL.
+fn named_params(params: &Bound<'_, PyDict>) -> PyResult<Vec<(String, String)>> {
+    params
+        .iter()
+        .map(|(key, value)| Ok((key.extract()?, value.extract()?)))
+        .collect()
+}
+
+/// Borrow named parameters in the form that rusqlite binds.
+fn bind_params(params: &[(String, String)]) -> Vec<(&str, &dyn rusqlite::ToSql)> {
+    params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
+        .collect()
+}
+
 /// A high-performance SQLite wrapper with FTS5 support
 #[pyclass]
 pub struct RustSQLiteWrapper {
-    connection_pool: Arc<Mutex<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>>>,
+    connection_pool: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 }
 
 #[pymethods]
 impl RustSQLiteWrapper {
     #[new]
-    pub fn new(db_path: &str, pool_size: u32) -> PyResult<Self> {
-        let manager = r2d2_sqlite::SqliteConnectionManager::file(db_path);
-        let pool = r2d2::Pool::builder()
-            .max_size(pool_size)
-            .build(manager)
-            .map_err(|e| {
+    pub fn new(py: Python<'_>, db_path: &str, pool_size: u32) -> PyResult<Self> {
+        py.allow_threads(|| {
+            let manager =
+                r2d2_sqlite::SqliteConnectionManager::file(db_path).with_init(init_connection);
+
+            // WAL mode is stored in the file. Switch to it on one connection first, so that the
+            // pool's connections, which open in parallel, do not compete for the lock it needs.
+            r2d2::ManageConnection::connect(&manager).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to create connection pool: {}",
+                    "Failed to open database: {}",
                     e
                 ))
             })?;
 
-        // Initialize database schema with FTS5 for full-text search
-        {
-            let conn = pool.get().map_err(|e| {
+            let pool = r2d2::Pool::builder()
+                .max_size(pool_size)
+                .build(manager)
+                .map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to create connection pool: {}",
+                        e
+                    ))
+                })?;
+
+            // Initialize database schema with FTS5 for full-text search
+            {
+                let conn = pool.get().map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to get connection: {}",
+                        e
+                    ))
+                })?;
+
+                // Main table for long-term memories
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS long_term_memories (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_description TEXT,
+                        metadata TEXT,
+                        datetime TEXT,
+                        score REAL
+                    )",
+                    [],
+                ).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to create table: {}",
+                        e
+                    ))
+                })?;
+
+                // FTS5 virtual table for full-text search
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS long_term_memories_fts USING fts5(
+                        task_description,
+                        metadata,
+                        content='long_term_memories',
+                        content_rowid='id'
+                    )",
+                    [],
+                ).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to create FTS5 table: {}",
+                        e
+                    ))
+                })?;
+
+                // Create triggers to keep FTS5 in sync
+                conn.execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS long_term_memories_ai AFTER INSERT ON long_term_memories BEGIN
+                        INSERT INTO long_term_memories_fts(rowid, task_description, metadata)
+                        VALUES (new.id, new.task_description, new.metadata);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS long_term_memories_ad AFTER DELETE ON long_term_memories BEGIN
+                        INSERT INTO long_term_memories_fts(long_term_memories_fts, rowid, task_description, metadata)
+                        VALUES('delete', old.id, old.task_description, old.metadata);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS long_term_memories_au AFTER UPDATE ON long_term_memories BEGIN
+                        INSERT INTO long_term_memories_fts(long_term_memories_fts, rowid, task_description, metadata)
+                        VALUES('delete', old.id, old.task_description, old.metadata);
+                        INSERT INTO long_term_memories_fts(rowid, task_description, metadata)
+                        VALUES (new.id, new.task_description, new.metadata);
+                    END;"
+                ).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to create FTS5 triggers: {}",
+                        e
+                    ))
+                })?;
+            }
+
+            Ok(RustSQLiteWrapper {
+                connection_pool: pool,
+            })
+        })
+    }
+
+    /// Insert a memory into the database
+    pub fn insert_memory(&self, py: Python<'_>, task_description: &str, metadata: &str, datetime: &str, score: f64) -> PyResult<i64> {
+        py.allow_threads(|| {
+            let conn = self.connection_pool.get().map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                     "Failed to get connection: {}",
                     e
                 ))
             })?;
 
-            // Main table for long-term memories
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS long_term_memories (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_description TEXT,
-                    metadata TEXT,
-                    datetime TEXT,
-                    score REAL
-                )",
-                [],
+                "INSERT INTO long_term_memories (task_description, metadata, datetime, score) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![task_description, metadata, datetime, score],
             ).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to create table: {}",
+                    "Failed to insert memory: {}",
                     e
                 ))
             })?;
 
-            // FTS5 virtual table for full-text search
-            conn.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS long_term_memories_fts USING fts5(
-                    task_description,
-                    metadata,
-                    content='long_term_memories',
-                    content_rowid='id'
-                )",
-                [],
-            ).map_err(|e| {
-                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to create FTS5 table: {}",
-                    e
-                ))
-            })?;
-
-            // Create triggers to keep FTS5 in sync
-            conn.execute_batch(
-                "CREATE TRIGGER IF NOT EXISTS long_term_memories_ai AFTER INSERT ON long_term_memories BEGIN
-                    INSERT INTO long_term_memories_fts(rowid, task_description, metadata)
-                    VALUES (new.id, new.task_description, new.metadata);
-                END;
-                CREATE TRIGGER IF NOT EXISTS long_term_memories_ad AFTER DELETE ON long_term_memories BEGIN
-                    INSERT INTO long_term_memories_fts(long_term_memories_fts, rowid, task_description, metadata)
-                    VALUES('delete', old.id, old.task_description, old.metadata);
-                END;
-                CREATE TRIGGER IF NOT EXISTS long_term_memories_au AFTER UPDATE ON long_term_memories BEGIN
-                    INSERT INTO long_term_memories_fts(long_term_memories_fts, rowid, task_description, metadata)
-                    VALUES('delete', old.id, old.task_description, old.metadata);
-                    INSERT INTO long_term_memories_fts(rowid, task_description, metadata)
-                    VALUES (new.id, new.task_description, new.metadata);
-                END;"
-            ).map_err(|e| {
-                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to create FTS5 triggers: {}",
-                    e
-                ))
-            })?;
-        }
-
-        Ok(RustSQLiteWrapper {
-            connection_pool: Arc::new(Mutex::new(pool)),
+            Ok(conn.last_insert_rowid())
         })
     }
 
-    /// Insert a memory into the database
-    pub fn insert_memory(&self, task_description: &str, metadata: &str, datetime: &str, score: f64) -> PyResult<i64> {
-        let pool = self.connection_pool.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to acquire pool lock: {}",
-                e
-            ))
-        })?;
-
-        let conn = pool.get().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to get connection: {}",
-                e
-            ))
-        })?;
-
-        conn.execute(
-            "INSERT INTO long_term_memories (task_description, metadata, datetime, score) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![task_description, metadata, datetime, score],
-        ).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to insert memory: {}",
-                e
-            ))
-        })?;
-
-        Ok(conn.last_insert_rowid())
-    }
-
     /// Full-text search using FTS5 - returns memories matching the query
-    pub fn search_memories(&self, query: &str, limit: usize) -> PyResult<Vec<HashMap<String, String>>> {
-        let pool = self.connection_pool.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to acquire pool lock: {}",
-                e
-            ))
-        })?;
-
-        let conn = pool.get().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to get connection: {}",
-                e
-            ))
-        })?;
-
-        // Quote each term so FTS5 matches the user's words literally instead
-        // of parsing punctuation and AND/OR/NOT/NEAR as query syntax.
-        let fts_query = fts5_literal_query(query);
-        if fts_query.is_empty() {
-            // FTS5 cannot match an empty query; let the caller fall back as
-            // it did before.
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "search query has no terms",
-            ));
-        }
-
-        // Use FTS5 MATCH for full-text search with BM25 ranking
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.task_description, m.metadata, m.datetime, m.score,
-                    bm25(long_term_memories_fts) as rank
-             FROM long_term_memories m
-             JOIN long_term_memories_fts fts ON m.id = fts.rowid
-             WHERE long_term_memories_fts MATCH ?1
-             ORDER BY rank
-             LIMIT ?2"
-        ).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to prepare query: {}",
-                e
-            ))
-        })?;
-
-        let rows = stmt.query_map(rusqlite::params![fts_query, limit as i64], |row| {
-            let mut map = HashMap::new();
-            map.insert("id".to_string(), row.get::<_, i64>(0)?.to_string());
-            map.insert("task_description".to_string(), row.get::<_, String>(1)?);
-            map.insert("metadata".to_string(), row.get::<_, String>(2)?);
-            map.insert("datetime".to_string(), row.get::<_, String>(3)?);
-            map.insert("score".to_string(), row.get::<_, f64>(4)?.to_string());
-            map.insert("rank".to_string(), row.get::<_, f64>(5)?.to_string());
-            Ok(map)
-        }).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to execute query: {}",
-                e
-            ))
-        })?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row.map_err(|e| {
+    pub fn search_memories(&self, py: Python<'_>, query: &str, limit: usize) -> PyResult<Vec<HashMap<String, String>>> {
+        py.allow_threads(|| {
+            let conn = self.connection_pool.get().map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to read row: {}",
+                    "Failed to get connection: {}",
                     e
                 ))
-            })?);
-        }
+            })?;
 
-        Ok(results)
+            // Quote each term so FTS5 matches the user's words literally instead
+            // of parsing punctuation and AND/OR/NOT/NEAR as query syntax.
+            let fts_query = fts5_literal_query(query);
+            if fts_query.is_empty() {
+                // FTS5 cannot match an empty query; let the caller fall back as
+                // it did before.
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "search query has no terms",
+                ));
+            }
+
+            // Use FTS5 MATCH for full-text search with BM25 ranking
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.task_description, m.metadata, m.datetime, m.score,
+                        bm25(long_term_memories_fts) as rank
+                 FROM long_term_memories m
+                 JOIN long_term_memories_fts fts ON m.id = fts.rowid
+                 WHERE long_term_memories_fts MATCH ?1
+                 ORDER BY rank
+                 LIMIT ?2"
+            ).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to prepare query: {}",
+                    e
+                ))
+            })?;
+
+            let rows = stmt.query_map(rusqlite::params![fts_query, limit as i64], |row| {
+                let mut map = HashMap::new();
+                map.insert("id".to_string(), row.get::<_, i64>(0)?.to_string());
+                map.insert("task_description".to_string(), row.get::<_, String>(1)?);
+                map.insert("metadata".to_string(), row.get::<_, String>(2)?);
+                map.insert("datetime".to_string(), row.get::<_, String>(3)?);
+                map.insert("score".to_string(), row.get::<_, f64>(4)?.to_string());
+                map.insert("rank".to_string(), row.get::<_, f64>(5)?.to_string());
+                Ok(map)
+            }).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to execute query: {}",
+                    e
+                ))
+            })?;
+
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row.map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to read row: {}",
+                        e
+                    ))
+                })?);
+            }
+
+            Ok(results)
+        })
     }
 
     /// Execute a raw SELECT query and return results
-    pub fn execute_query(&self, query: &str, params: Bound<'_, PyDict>) -> PyResult<Vec<HashMap<String, String>>> {
-        let pool = self.connection_pool.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to acquire pool lock: {}",
-                e
-            ))
-        })?;
+    pub fn execute_query(&self, py: Python<'_>, query: &str, params: Bound<'_, PyDict>) -> PyResult<Vec<HashMap<String, String>>> {
+        let param_values = named_params(&params)?;
 
-        let conn = pool.get().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to get connection: {}",
-                e
-            ))
-        })?;
-
-        // Convert PyDict to named parameters
-        let mut param_values: Vec<(String, String)> = Vec::new();
-        for (key, value) in params.iter() {
-            let key_str: String = key.extract()?;
-            let value_str: String = value.extract()?;
-            param_values.push((key_str, value_str));
-        }
-
-        let mut stmt = conn.prepare(query).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to prepare query: {}",
-                e
-            ))
-        })?;
-
-        // Get column names
-        let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-
-        // Build params slice for binding
-        let params_slice: Vec<(&str, &dyn rusqlite::ToSql)> = param_values
-            .iter()
-            .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
-            .collect();
-
-        let rows = stmt.query_map(params_slice.as_slice(), |row| {
-            let mut map = HashMap::new();
-            for (i, col_name) in column_names.iter().enumerate() {
-                // Try to extract as string, fallback to debug format for other types
-                let value: String = match row.get::<_, rusqlite::types::Value>(i) {
-                    Ok(rusqlite::types::Value::Null) => "null".to_string(),
-                    Ok(rusqlite::types::Value::Integer(i)) => i.to_string(),
-                    Ok(rusqlite::types::Value::Real(f)) => f.to_string(),
-                    Ok(rusqlite::types::Value::Text(s)) => s,
-                    Ok(rusqlite::types::Value::Blob(b)) => format!("{:?}", b),
-                    Err(_) => "error".to_string(),
-                };
-                map.insert(col_name.clone(), value);
-            }
-            Ok(map)
-        }).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to execute query: {}",
-                e
-            ))
-        })?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row.map_err(|e| {
+        py.allow_threads(|| {
+            let conn = self.connection_pool.get().map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to read row: {}",
+                    "Failed to get connection: {}",
                     e
                 ))
-            })?);
-        }
+            })?;
 
-        Ok(results)
+            let mut stmt = conn.prepare(query).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to prepare query: {}",
+                    e
+                ))
+            })?;
+
+            // Get column names
+            let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+
+            let params_slice = bind_params(&param_values);
+
+            let rows = stmt.query_map(params_slice.as_slice(), |row| {
+                let mut map = HashMap::new();
+                for (i, col_name) in column_names.iter().enumerate() {
+                    // Try to extract as string, fallback to debug format for other types
+                    let value: String = match row.get::<_, rusqlite::types::Value>(i) {
+                        Ok(rusqlite::types::Value::Null) => "null".to_string(),
+                        Ok(rusqlite::types::Value::Integer(i)) => i.to_string(),
+                        Ok(rusqlite::types::Value::Real(f)) => f.to_string(),
+                        Ok(rusqlite::types::Value::Text(s)) => s,
+                        Ok(rusqlite::types::Value::Blob(b)) => format!("{:?}", b),
+                        Err(_) => "error".to_string(),
+                    };
+                    map.insert(col_name.clone(), value);
+                }
+                Ok(map)
+            }).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to execute query: {}",
+                    e
+                ))
+            })?;
+
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row.map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to read row: {}",
+                        e
+                    ))
+                })?);
+            }
+
+            Ok(results)
+        })
     }
 
     /// Execute an INSERT/UPDATE/DELETE query
-    pub fn execute_update(&self, query: &str, params: Bound<'_, PyDict>) -> PyResult<usize> {
-        let pool = self.connection_pool.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to acquire pool lock: {}",
-                e
-            ))
-        })?;
+    pub fn execute_update(&self, py: Python<'_>, query: &str, params: Bound<'_, PyDict>) -> PyResult<usize> {
+        let param_values = named_params(&params)?;
 
-        let conn = pool.get().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to get connection: {}",
-                e
-            ))
-        })?;
+        py.allow_threads(|| {
+            let conn = self.connection_pool.get().map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to get connection: {}",
+                    e
+                ))
+            })?;
 
-        // Convert PyDict to named parameters
-        let mut param_values: Vec<(String, String)> = Vec::new();
-        for (key, value) in params.iter() {
-            let key_str: String = key.extract()?;
-            let value_str: String = value.extract()?;
-            param_values.push((key_str, value_str));
-        }
+            let params_slice = bind_params(&param_values);
 
-        let params_slice: Vec<(&str, &dyn rusqlite::ToSql)> = param_values
-            .iter()
-            .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
-            .collect();
+            let affected = conn.execute(query, params_slice.as_slice()).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to execute update: {}",
+                    e
+                ))
+            })?;
 
-        let affected = conn.execute(query, params_slice.as_slice()).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to execute update: {}",
-                e
-            ))
-        })?;
-
-        Ok(affected)
+            Ok(affected)
+        })
     }
 
     /// Execute multiple queries in a batch within a transaction
-    pub fn execute_batch(&self, queries: Bound<'_, PyList>) -> PyResult<Vec<usize>> {
-        let pool = self.connection_pool.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to acquire pool lock: {}",
-                e
-            ))
-        })?;
-
-        let mut conn = pool.get().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to get connection: {}",
-                e
-            ))
-        })?;
-
-        // Use a transaction for batch operations
-        let tx = conn.transaction().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to start transaction: {}",
-                e
-            ))
-        })?;
-
-        let mut results = Vec::new();
-
+    pub fn execute_batch(&self, py: Python<'_>, queries: Bound<'_, PyList>) -> PyResult<Vec<usize>> {
+        // Each item should be a tuple of (query, params_dict)
+        let mut statements: Vec<(String, Vec<(String, String)>)> = Vec::new();
         for item in queries.iter() {
-            // Each item should be a tuple of (query, params_dict)
             if let Ok(tuple) = item.downcast::<PyTuple>() {
                 if tuple.len() == 2 {
                     let query: String = tuple.get_item(0)?.extract()?;
-                    let params: Bound<'_, PyDict> = tuple.get_item(1)?.downcast()?.clone();
-
-                    // Convert params
-                    let mut param_values: Vec<(String, String)> = Vec::new();
-                    for (key, value) in params.iter() {
-                        let key_str: String = key.extract()?;
-                        let value_str: String = value.extract()?;
-                        param_values.push((key_str, value_str));
-                    }
-
-                    let params_slice: Vec<(&str, &dyn rusqlite::ToSql)> = param_values
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
-                        .collect();
-
-                    let affected = tx.execute(&query, params_slice.as_slice()).map_err(|e| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "Failed to execute batch query: {}",
-                            e
-                        ))
-                    })?;
-
-                    results.push(affected);
+                    let params = tuple.get_item(1)?;
+                    statements.push((query, named_params(params.downcast()?)?));
                 }
             }
         }
 
-        tx.commit().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to commit transaction: {}",
-                e
-            ))
-        })?;
+        py.allow_threads(|| {
+            let mut conn = self.connection_pool.get().map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to get connection: {}",
+                    e
+                ))
+            })?;
 
-        Ok(results)
+            // Use a transaction for batch operations
+            let tx = conn.transaction().map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to start transaction: {}",
+                    e
+                ))
+            })?;
+
+            let mut results = Vec::new();
+
+            for (query, param_values) in &statements {
+                let params_slice = bind_params(param_values);
+
+                let affected = tx.execute(query, params_slice.as_slice()).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to execute batch query: {}",
+                        e
+                    ))
+                })?;
+
+                results.push(affected);
+            }
+
+            tx.commit().map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to commit transaction: {}",
+                    e
+                ))
+            })?;
+
+            Ok(results)
+        })
     }
 
     /// Get all memories ordered by datetime (most recent first)
-    pub fn get_all_memories(&self, limit: usize) -> PyResult<Vec<HashMap<String, String>>> {
-        let pool = self.connection_pool.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to acquire pool lock: {}",
-                e
-            ))
-        })?;
-
-        let conn = pool.get().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to get connection: {}",
-                e
-            ))
-        })?;
-
-        let mut stmt = conn.prepare(
-            "SELECT id, task_description, metadata, datetime, score
-             FROM long_term_memories
-             ORDER BY datetime DESC
-             LIMIT ?1"
-        ).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to prepare query: {}",
-                e
-            ))
-        })?;
-
-        let rows = stmt.query_map([limit as i64], |row| {
-            let mut map = HashMap::new();
-            map.insert("id".to_string(), row.get::<_, i64>(0)?.to_string());
-            map.insert("task_description".to_string(), row.get::<_, String>(1)?);
-            map.insert("metadata".to_string(), row.get::<_, String>(2)?);
-            map.insert("datetime".to_string(), row.get::<_, String>(3)?);
-            map.insert("score".to_string(), row.get::<_, f64>(4)?.to_string());
-            Ok(map)
-        }).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to execute query: {}",
-                e
-            ))
-        })?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row.map_err(|e| {
+    pub fn get_all_memories(&self, py: Python<'_>, limit: usize) -> PyResult<Vec<HashMap<String, String>>> {
+        py.allow_threads(|| {
+            let conn = self.connection_pool.get().map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "Failed to read row: {}",
+                    "Failed to get connection: {}",
                     e
                 ))
-            })?);
-        }
+            })?;
 
-        Ok(results)
+            let mut stmt = conn.prepare(
+                "SELECT id, task_description, metadata, datetime, score
+                 FROM long_term_memories
+                 ORDER BY datetime DESC
+                 LIMIT ?1"
+            ).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to prepare query: {}",
+                    e
+                ))
+            })?;
+
+            let rows = stmt.query_map([limit as i64], |row| {
+                let mut map = HashMap::new();
+                map.insert("id".to_string(), row.get::<_, i64>(0)?.to_string());
+                map.insert("task_description".to_string(), row.get::<_, String>(1)?);
+                map.insert("metadata".to_string(), row.get::<_, String>(2)?);
+                map.insert("datetime".to_string(), row.get::<_, String>(3)?);
+                map.insert("score".to_string(), row.get::<_, f64>(4)?.to_string());
+                Ok(map)
+            }).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Failed to execute query: {}",
+                    e
+                ))
+            })?;
+
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row.map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "Failed to read row: {}",
+                        e
+                    ))
+                })?);
+            }
+
+            Ok(results)
+        })
     }
 }
 

@@ -39,6 +39,10 @@ See the [supported-versions policy](SUPPORT.md) for the meaning of releases befo
 
 ### Changed
 
+- Run SQLite queries from several threads at the same time: `RustSQLiteWrapper`
+  no longer locks the whole connection pool, and releases the GIL during SQLite
+  work. Databases opened with the Rust extension are switched to WAL mode
+  ([#114](https://github.com/neul-labs/fast-crewai/issues/114)).
 - Remove unsupported SIMD and TF-IDF claims from the docs, stop the quick start and memory
   guide from saying the shim speeds up CrewAI itself, and correct the MkDocs site metadata
   ([#118](https://github.com/neul-labs/fast-crewai/issues/118)).
