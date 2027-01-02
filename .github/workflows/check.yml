@@ -1,0 +1,30 @@
+name: check
+on: { push: { branches: [ci/no-python-sqlite] } }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, windows-latest], py: ['3.11', '3.13'] }
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with: { persist-credentials: false }
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      with: { toolchain: stable, rustflags: '' }
+    - run: uv python pin ${{ matrix.py }} && uv sync -q --dev && uv run maturin develop 2>&1 | tail -60; uv run python -c "import fast_crewai,sys; sys.exit(0 if fast_crewai.is_rust_available() else 1)"
+    - run: uv run pytest -q --tb=short -m "not slow and not integration and not performance" 2>&1 | tail -80; exit ${PIPESTATUS[0]}
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with: { persist-credentials: false }
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      with: { toolchain: stable, components: 'rustfmt, clippy', rustflags: '' }
+    - run: uv sync -q --dev --no-install-project; uv run --no-sync black --check fast_crewai tests && uv run --no-sync isort --check-only fast_crewai tests && uv run --no-sync flake8 fast_crewai tests --max-line-length=100 --extend-ignore=E203,W503
+    - if: always()
+      run: cargo fmt --all -- --check | head -500; cargo clippy --all-targets 2>&1 | grep -A8 -E '^(warning|error)' | head -90
