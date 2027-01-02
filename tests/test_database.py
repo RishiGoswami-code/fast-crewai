@@ -344,7 +344,7 @@ def test_named_parameters_may_include_their_prefix(tmp_path):
         ("SELECT ?", (object(),)),
         ("SELECT ?", (2**63,)),
     ],
-    ids=["none", "too-many", "no-name", "missing-name", "type", "too-large"],
+    ids=["none", "too-many", "no-name", "missing-name", "type", "overflow"],
 )
 def test_parameters_that_do_not_fit_raise(db, query, params):
     with pytest.raises(DatabaseError):
