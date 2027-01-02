@@ -3,7 +3,7 @@
 
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
 use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -1046,11 +1046,7 @@ fn run_update(
     bind_params(&mut stmt, params, context)?;
 
     let mut rows = stmt.raw_query();
-    while rows
-        .next()
-        .map_err(|e| sqlite_error(context, e))?
-        .is_some()
-    {}
+    while rows.next().map_err(|e| sqlite_error(context, e))?.is_some() {}
     drop(rows);
 
     let keyword = query.split_whitespace().next().unwrap_or("");
